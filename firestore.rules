@@ -13,6 +13,10 @@ service cloud.firestore {
       // or a trusted Admin SDK backend. Clients cannot grant themselves roles.
       allow create, update, delete: if false;
     }
+    match /agents/{agentId} {
+      allow read: if isActiveUser();
+      allow create, update, delete: if isAdmin();
+    }
     match /clients/{clientId} {
       allow read: if isAdmin() || (isManager() && resource.data.managerUid == request.auth.uid);
       allow create: if isAdmin() || (isManager() && request.resource.data.managerUid == request.auth.uid);

@@ -4,7 +4,7 @@
   "description": "Client and blood test booking management",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f4f7f8",
-  "theme_color": "#0f766e",
-  "icons": []
+  "background_color": "#f3f6fb",
+  "theme_color": "#0a4a99",
+  "icons": [{ "src": "/logo-mark.png", "sizes": "394x419", "type": "image/png", "purpose": "any" }]
 }
