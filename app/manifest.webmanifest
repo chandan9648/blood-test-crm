@@ -1,0 +1,10 @@
+{
+  "name": "CareTrack Blood Test CRM",
+  "short_name": "CareTrack",
+  "description": "Client and blood test booking management",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f7f8",
+  "theme_color": "#0f766e",
+  "icons": []
+}

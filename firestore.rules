@@ -1,0 +1,30 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function userDoc() { return get(/databases/$(database)/documents/Admins/$(request.auth.uid)).data; }
+    function isAdmin() { return signedIn() && userDoc().role == 'admin' && userDoc().active != false; }
+    function isManager() { return signedIn() && userDoc().role == 'manager' && userDoc().active != false; }
+    function isActiveUser() { return isAdmin() || isManager(); }
+
+    match /Admins/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // User profiles/roles must be provisioned by an administrator using Firebase Console
+      // or a trusted Admin SDK backend. Clients cannot grant themselves roles.
+      allow create, update, delete: if false;
+    }
+    match /clients/{clientId} {
+      allow read: if isAdmin() || (isManager() && resource.data.managerUid == request.auth.uid);
+      allow create: if isAdmin() || (isManager() && request.resource.data.managerUid == request.auth.uid);
+      allow update: if isAdmin() || (isManager() && resource.data.managerUid == request.auth.uid && request.resource.data.managerUid == request.auth.uid);
+      allow delete: if isAdmin();
+    }
+    match /testBookings/{bookingId} {
+      allow read: if isAdmin() || (isManager() && resource.data.createdBy == request.auth.uid);
+      allow create: if isActiveUser() && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isAdmin() || (isManager() && resource.data.createdBy == request.auth.uid && request.resource.data.createdBy == request.auth.uid);
+      allow delete: if isAdmin();
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
