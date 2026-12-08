@@ -192,8 +192,9 @@ export function parseSheet(ws: XLSX.WorkSheet, clients: Client[], bookings: Test
       let status: BookingStatus = "Pending";
       if (cancelled || /cancel/.test(st)) status = "Cancelled";
       else if (/resched/.test(st)) status = "Rescheduled";
+      else if (/^sched/.test(st)) status = "Scheduled";
       else if (/complet|^done/.test(st) || (!st && testDoneYes && doneDate)) status = "Completed";
-      if (stRaw && !/complet|cancel|resched|pending|^done/.test(st)) testNotes.push(stRaw);
+      if (stRaw && !/complet|cancel|sched|pending|^done/.test(st)) testNotes.push(stRaw);
       if (/report\s*pending/.test(st)) testNotes.push("Report pending");
       // platform (long text in this column is really a remark)
       let platform = cell(r, "platform");

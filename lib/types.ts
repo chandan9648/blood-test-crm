@@ -3,14 +3,16 @@ export type CRMUser = { uid: string; name: string; email: string; role: UserRole
 export type Client = {
   id: string; clientName: string; mobile: string; managerUid: string; managerName: string;
   agentId?: string; agentName?: string; package?: string;
-  nonServiceable: boolean; pinCode: string; callStatus: string; feedback: string;
+  nonServiceable: boolean; dob?: string; email?: string; pinCode: string; familyMembers?: FamilyMember[]; callStatus: string; feedback: string;
   createdAt?: string; updatedAt?: string;
 };
+export type FamilyMember = { id: string; name: string; dob: string; mobile: string; email: string; relation: string; createdAt: string };
+export const RELATIONS = ["Spouse", "Father", "Mother", "Son", "Daughter", "Brother", "Sister", "Grandfather", "Grandmother", "Father-in-law", "Mother-in-law", "Other"];
 export type Agent = {
   id: string; name: string; mobile: string; email?: string; area?: string; notes?: string;
   active: boolean; createdAt?: string; updatedAt?: string;
 };
-export type BookingStatus = "Pending" | "Completed" | "Cancelled" | "Rescheduled";
+export type BookingStatus = "Pending" | "Scheduled" | "Completed" | "Cancelled" | "Rescheduled";
 export type TestType = "Blood Test" | "Tele GP";
 export type TestBooking = {
   id: string; clientId: string; clientName: string; testType?: TestType; testName: string; bookingDate: string;
@@ -18,6 +20,8 @@ export type TestBooking = {
   completionTime: string; status: BookingStatus; testDone: boolean; platform: string;
   feedback: string; createdBy: string; createdAt?: string; updatedAt?: string;
 };
+
+export const PLATFORMS = ["HealthAssure", "Practo"];
 
 export const PACKAGES = ["CBC", "Package 1", "Package 2", "Package 3", "Package 4", "Package 5"];
 

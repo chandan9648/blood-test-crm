@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  addDoc, collection, deleteDoc, doc, getDoc, onSnapshot, orderBy,
+  addDoc, arrayRemove, arrayUnion, collection, deleteDoc, doc, getDoc, onSnapshot, orderBy,
   query, updateDoc, where, writeBatch
 } from "firebase/firestore";
 import {
@@ -13,8 +13,9 @@ import Icon from "@/components/Icon";
 import { Bar, BarChart, CartesianGrid, LabelList, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import * as XLSX from "xlsx";
 import { auth, db, firebaseConfigured } from "@/lib/firebase";
-import { Agent, BookingStatus, CALL_STATUSES, Client, CRMUser, normalizeCallStatus, PACKAGES, TestBooking, TestType } from "@/lib/types";
+import { Agent, BookingStatus, CALL_STATUSES, Client, CRMUser, FamilyMember, RELATIONS, normalizeCallStatus, PACKAGES, PLATFORMS, TestBooking, TestType } from "@/lib/types";
 import { formatDate, todayISO } from "@/lib/date";
+import { downloadStyledExcel } from "@/lib/exportExcel";
 import UploadPage from "@/components/UploadPage";
 import { useTheme } from "@/lib/theme";
 
@@ -22,13 +23,18 @@ import { useTheme } from "@/lib/theme";
 /* Constants & helpers                                                 */
 /* ------------------------------------------------------------------ */
 type Tab = "dashboard" | "clients" | "bookings" | "calendar" | "upload" | "agents" | "team";
+const TABS: Tab[] = ["dashboard", "clients", "bookings", "calendar", "upload", "agents", "team"];
+const ADMIN_TABS: Tab[] = ["agents", "team"];
+type NavState = { tab: Tab; idx: number };
+const navState = (): NavState | null => { const st = window.history.state as Partial<NavState> | null; return st && st.tab && TABS.includes(st.tab) ? { tab: st.tab, idx: st.idx ?? 0 } : null; };
 type Toast = { id: number; text: string; kind: "success" | "error" | "info" };
 type Ops = ((b: ReturnType<typeof writeBatch>) => void)[];
 
-const emptyClient = { clientName: "", mobile: "", managerUid: "", managerName: "", agentId: "", agentName: "", package: "", nonServiceable: false, pinCode: "", callStatus: "", feedback: "" };
+const emptyFamily = { name: "", dob: "", mobile: "", email: "", relation: "" };
+const emptyClient = { clientName: "", mobile: "", managerUid: "", managerName: "", agentId: "", agentName: "", package: "", nonServiceable: false, dob: "", email: "", pinCode: "", callStatus: "", feedback: "" };
 const emptyAgent = { name: "", mobile: "", email: "", area: "", notes: "", active: true };
 const TEST_TYPES: TestType[] = ["Blood Test", "Tele GP"];
-const STATUSES: BookingStatus[] = ["Pending", "Completed", "Cancelled", "Rescheduled"];
+const STATUSES: BookingStatus[] = ["Pending", "Scheduled", "Completed", "Cancelled", "Rescheduled"];
 const csClass = (v?: string) => "cs-" + normalizeCallStatus(v).replace(/[^a-z]/gi, "").toLowerCase();
 // Chart palettes — validated (dataviz validate_palette.js) for light (#fff) and dark (#131c2e) surfaces
 const CHARTS = {
@@ -42,7 +48,7 @@ let itemKey = 0;
 const newItem = (prev?: Partial<BookingItem>): BookingItem => ({ key: ++itemKey, testType: "Blood Test", testName: "", bookingDate: todayISO(), bookingTime: "", testDate: todayISO(), testTime: "", completionDate: "", completionTime: "", status: "Pending", testDone: false, platform: "HealthAssure", feedback: "", ...prev });
 
 const typeOf = (b: TestBooking): TestType => b.testType || "Blood Test";
-const isOpen = (b: TestBooking) => b.status === "Pending" || b.status === "Rescheduled";
+const isOpen = (b: TestBooking) => b.status === "Pending" || b.status === "Scheduled" || b.status === "Rescheduled";
 const isOverdue = (b: TestBooking, today = todayISO()) => isOpen(b) && !!b.testDate && b.testDate < today;
 const addDays = (iso: string, n: number) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); const p = (x: number) => String(x).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
 const fmtTime = (t?: string) => { if (!t) return ""; const [h, m] = t.split(":").map(Number); if (Number.isNaN(h)) return t; return `${h % 12 || 12}:${String(m || 0).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; };
@@ -98,6 +104,7 @@ export default function CRMApp() {
   const [agentFilter, setAgentFilter] = useState("All");
   const [packageFilter, setPackageFilter] = useState("All");
   const [callFilter, setCallFilter] = useState("All");
+  const [testFilter, setTestFilter] = useState("All");
   const [page, setPage] = useState(1);
   const [schedulePast, setSchedulePast] = useState(false);
 
@@ -111,6 +118,8 @@ export default function CRMApp() {
   const [bookingItems, setBookingItems] = useState<BookingItem[]>([newItem()]);
   const [profileClient, setProfileClient] = useState<Client | null>(null);
   const [showAgent, setShowAgent] = useState(false);
+  const [familyFor, setFamilyFor] = useState<Client | null>(null);
+  const [familyForm, setFamilyForm] = useState(emptyFamily);
   const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
   const [agentForm, setAgentForm] = useState(emptyAgent);
 
@@ -157,12 +166,39 @@ export default function CRMApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, profile]);
 
-  useEffect(() => { setPage(1); }, [tab, search, statusFilter, typeFilter, dateFilter, agentFilter, packageFilter, callFilter]);
-  useEffect(() => { setSelectedIds(new Set()); }, [tab, search, agentFilter, packageFilter, callFilter]);
+  useEffect(() => { setPage(1); }, [tab, search, statusFilter, typeFilter, dateFilter, agentFilter, packageFilter, callFilter, testFilter]);
+  useEffect(() => { setSelectedIds(new Set()); }, [tab, search, agentFilter, packageFilter, callFilter, testFilter]);
   useEffect(() => { setNavOpen(false); }, [tab]);
 
   const isAdmin = profile?.role === "admin";
   const today = todayISO();
+
+  /* ---------- browser history: each section is its own history entry, so Back goes one section back ---------- */
+  // "init" until the init effect has run; then the tab we are still switching to on load (no push for it), or null.
+  const syncTo = useRef<Tab | "init" | null>("init");
+  useEffect(() => {
+    if (syncTo.current === "init") return;
+    if (syncTo.current) { if (tab !== syncTo.current) return; syncTo.current = null; }
+    if (navState()?.tab === tab) return;
+    window.history.pushState({ tab, idx: (navState()?.idx ?? 0) + 1 } satisfies NavState, "", `#${tab}`);
+  }, [tab]);
+  useEffect(() => {
+    const hash = window.location.hash.slice(1) as Tab;
+    const start = navState()?.tab ?? (TABS.includes(hash) ? hash : "dashboard");
+    window.history.replaceState({ tab: start, idx: navState()?.idx ?? 0 } satisfies NavState, "", `#${start}`);
+    syncTo.current = start === tab ? null : start; // `tab` here is the first-render value
+    setTab(start);
+    const onPop = () => { setTab(navState()?.tab ?? "dashboard"); setNavOpen(false); };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  // Managers cannot open admin-only sections (e.g. from an old #agents link).
+  useEffect(() => { if (profile && !isAdmin && ADMIN_TABS.includes(tab)) setTab("dashboard"); }, [profile, isAdmin, tab]);
+  /** In-page Back: one step back in this app's history, or to the dashboard when there is nothing to go back to. */
+  function goBack() {
+    if ((navState()?.idx ?? 0) > 0) window.history.back();
+    else setTab("dashboard");
+  }
 
   /* ---------- derived data ---------- */
   const bookingsByClient = useMemo(() => {
@@ -171,12 +207,26 @@ export default function CRMApp() {
     return m;
   }, [bookings]);
 
+  /** Family members = members added on a client's profile, plus clients sharing one mobile number
+   *  (same mobile, different name; see the Excel upload guide). A family = one such client or one shared mobile. */
+  function familyStats(list: Client[]) {
+    const byMobile = new Map<string, number>();
+    list.forEach(c => { const m = mobile10(c.mobile || ""); if (m) byMobile.set(m, (byMobile.get(m) || 0) + 1); });
+    const sizes = [...byMobile.values()].filter(n => n > 1);
+    const withAdded = list.filter(c => c.familyMembers?.length);
+    return {
+      nonServiceable: list.filter(c => c.nonServiceable).length,
+      familyMembers: sizes.reduce((a, n) => a + n, 0) + withAdded.reduce((a, c) => a + (c.familyMembers?.length || 0), 0),
+      families: sizes.length + withAdded.length,
+    };
+  }
+
   const stats = useMemo(() => {
     const week = addDays(today, 7);
     const weekAgo = addDays(today, -7);
     const todays = bookings.filter(b => b.testDate === today && b.status !== "Cancelled");
     const completed = bookings.filter(b => b.status === "Completed").length;
-    const closed = bookings.filter(b => b.status !== "Pending" && b.status !== "Rescheduled").length;
+    const closed = bookings.filter(b => !isOpen(b)).length;
     return {
       todays,
       todayBlood: todays.filter(b => typeOf(b) === "Blood Test").length,
@@ -187,6 +237,7 @@ export default function CRMApp() {
       completionRate: closed ? Math.round((completed / closed) * 100) : 0,
       newClients: clients.filter(c => (c.createdAt || "").slice(0, 10) >= weekAgo).length,
       teleGp: bookings.filter(b => typeOf(b) === "Tele GP").length,
+      ...familyStats(clients),
     };
   }, [bookings, clients, today]);
 
@@ -207,7 +258,8 @@ export default function CRMApp() {
     const ids = new Set(clients.filter(c => c.agentId === a.id).map(c => c.id));
     const tests = bookings.filter(b => ids.has(b.clientId));
     const done = tests.filter(b => b.status === "Completed").length;
-    return { agent: a, clients: ids.size, tests: tests.length, done, rate: tests.length ? Math.round(done / tests.length * 100) : 0 };
+    const pending = new Set(tests.filter(isOpen).map(b => b.clientId)).size; // clients with an open (pending/scheduled/rescheduled) test
+    return { agent: a, clients: ids.size, tests: tests.length, done, pending, rate: tests.length ? Math.round(done / tests.length * 100) : 0 };
   }).sort((x, y) => y.tests - x.tests || y.clients - x.clients), [agents, clients, bookings]);
 
   const filteredClients = useMemo(() => {
@@ -216,8 +268,9 @@ export default function CRMApp() {
       `${c.clientName} ${c.mobile} ${c.pinCode} ${c.agentName || ""} ${c.package || ""}`.toLowerCase().includes(q) &&
       (agentFilter === "All" || (agentFilter === "none" ? !c.agentId : c.agentId === agentFilter)) &&
       (packageFilter === "All" || (packageFilter === "none" ? !c.package : c.package === packageFilter)) &&
-      (callFilter === "All" || normalizeCallStatus(c.callStatus) === callFilter));
-  }, [clients, search, agentFilter, packageFilter, callFilter]);
+      (callFilter === "All" || normalizeCallStatus(c.callStatus) === callFilter) &&
+      (testFilter === "All" || (bookingsByClient.get(c.id) || []).some(isOpen)));
+  }, [clients, search, agentFilter, packageFilter, callFilter, testFilter, bookingsByClient]);
 
   const filteredBookings = useMemo(() => {
     const q = search.toLowerCase();
@@ -247,7 +300,7 @@ export default function CRMApp() {
   }
   function openEdit(c: Client) {
     setEditingClient(c);
-    setClientForm({ clientName: c.clientName, mobile: mobile10(c.mobile), managerUid: c.managerUid || "", managerName: c.managerName || "", agentId: c.agentId || "", agentName: c.agentName || "", package: c.package || "", nonServiceable: c.nonServiceable || false, pinCode: c.pinCode || "", callStatus: normalizeCallStatus(c.callStatus), feedback: c.feedback || "" });
+    setClientForm({ clientName: c.clientName, mobile: mobile10(c.mobile), managerUid: c.managerUid || "", managerName: c.managerName || "", agentId: c.agentId || "", agentName: c.agentName || "", package: c.package || "", nonServiceable: c.nonServiceable || false, dob: c.dob || "", email: c.email || "", pinCode: c.pinCode || "", callStatus: normalizeCallStatus(c.callStatus), feedback: c.feedback || "" });
     setShowClient(true);
   }
   const duplicateClient = useMemo(() => {
@@ -255,6 +308,25 @@ export default function CRMApp() {
     if (m.length < 10) return null;
     return clients.find(c => c.id !== editingClient?.id && digits(c.mobile).slice(-10) === m) || null;
   }, [clientForm.mobile, clients, editingClient]);
+
+  /* ---------- family members (stored on the client document) ---------- */
+  function openFamily(c: Client) { setFamilyFor(c); setFamilyForm(emptyFamily); }
+  async function saveFamily(e: React.FormEvent) {
+    e.preventDefault(); if (!familyFor) return;
+    setSaving(true);
+    try {
+      const m: FamilyMember = { id: crypto.randomUUID(), name: familyForm.name.trim(), dob: familyForm.dob, mobile: mobile10(familyForm.mobile), email: familyForm.email.trim(), relation: familyForm.relation, createdAt: new Date().toISOString() };
+      await updateDoc(doc(db, "clients", familyFor.id), { familyMembers: arrayUnion(m), updatedAt: new Date().toISOString() });
+      notify(`${m.name} added to ${familyFor.clientName}'s family.`);
+      setFamilyFor(null); setFamilyForm(emptyFamily);
+    } catch (e) { fail("Could not add family member", e); }
+    setSaving(false);
+  }
+  async function removeFamily(c: Client, m: FamilyMember) {
+    if (!confirm(`Remove ${m.name} (${m.relation}) from ${c.clientName}'s family?`)) return;
+    try { await updateDoc(doc(db, "clients", c.id), { familyMembers: arrayRemove(m), updatedAt: new Date().toISOString() }); notify("Family member removed.", "info"); }
+    catch (e) { fail("Could not remove family member", e); }
+  }
 
   async function saveClient(e: React.FormEvent) {
     e.preventDefault(); if (!user || !profile) return;
@@ -332,12 +404,13 @@ export default function CRMApp() {
     setSaving(true);
     try {
       const now = new Date().toISOString();
+      const nowDate = todayISO(), nowTime = new Date().toTimeString().slice(0, 5); // booking date/time = when it was booked
       if (editingBooking) {
         const { key, ...item } = bookingItems[0];
         await updateDoc(doc(db, "testBookings", editingBooking.id), { ...item, clientId: selectedClient.id, clientName: selectedClient.clientName, updatedAt: now });
         notify("Test booking updated.");
       } else {
-        await commitOps(bookingItems.map(({ key, ...item }) => (b: ReturnType<typeof writeBatch>) => b.set(doc(collection(db, "testBookings")), { ...item, clientId: selectedClient.id, clientName: selectedClient.clientName, createdBy: user.uid, createdAt: now, updatedAt: now })));
+        await commitOps(bookingItems.map(({ key, ...item }) => (b: ReturnType<typeof writeBatch>) => b.set(doc(collection(db, "testBookings")), { ...item, bookingDate: nowDate, bookingTime: nowTime, clientId: selectedClient.id, clientName: selectedClient.clientName, createdBy: user.uid, createdAt: now, updatedAt: now })));
         notify(`${bookingItems.length} test${bookingItems.length > 1 ? "s" : ""} booked for ${selectedClient.clientName}.`);
       }
       setShowBooking(false); setEditingBooking(null); setBookingItems([newItem()]);
@@ -392,6 +465,33 @@ export default function CRMApp() {
       await commitOps([...linked.map(c => (b: ReturnType<typeof writeBatch>) => b.update(doc(db, "clients", c.id), { agentId: "", agentName: "", updatedAt: now })), b => b.delete(doc(db, "agents", a.id))]);
       notify(`Agent "${a.name}" deleted.`);
     } catch (e) { fail("Could not delete agent", e); }
+  }
+
+  /* ---------- client Excel export: readable columns, no internal IDs, green header ---------- */
+  /** "2026-12-08" (or an ISO timestamp) -> "08/12/2026" */
+  const dmy = (iso: string) => { const [y, m, d] = iso.slice(0, 10).split("-"); return y && m && d ? `${d}/${m}/${y}` : iso; };
+  const CLIENT_COLS = ["Client name", "Mobile", "Email", "Date of birth", "Agent", "Manager", "PIN code", "Serviceable", "Package", "Call status", "Total tests", "Completed", "Open tests", "Family members", "Created date", "Feedback"];
+  const FAMILY_COLS = ["Client name", "Client mobile", "Member name", "Relation", "Date of birth", "Mobile", "Email"];
+  async function exportClients(list: Client[]) {
+    try {
+      const rows = list.map(c => {
+        const cb = bookingsByClient.get(c.id) || [];
+        return {
+          "Client name": c.clientName, Mobile: c.mobile, Email: c.email || "", "Date of birth": c.dob ? dmy(c.dob) : "",
+          Agent: c.agentName || "", Manager: c.managerName || "", "PIN code": c.pinCode || "", Serviceable: c.nonServiceable ? "No" : "Yes",
+          Package: c.package || "", "Call status": normalizeCallStatus(c.callStatus), "Total tests": cb.length,
+          Completed: cb.filter(b => b.status === "Completed").length, "Open tests": cb.filter(isOpen).length,
+          "Family members": c.familyMembers?.length || 0, "Created date": c.createdAt ? dmy(c.createdAt.slice(0, 10)) : "",
+          Feedback: c.feedback || "",
+        } as Record<string, string | number>;
+      });
+      const family = list.flatMap(c => (c.familyMembers || []).map(m => ({ "Client name": c.clientName, "Client mobile": c.mobile, "Member name": m.name, Relation: m.relation, "Date of birth": m.dob ? dmy(m.dob) : "", Mobile: m.mobile, Email: m.email } as Record<string, string | number>)));
+      const sheets = [{ name: "Clients", rows, columns: CLIENT_COLS, wrap: ["Feedback"] }];
+      if (family.length) sheets.push({ name: "Family members", rows: family, columns: FAMILY_COLS, wrap: [] });
+      const filename = `allclients_data_${dmy(today).replace(/\//g, "-")}.xlsx`; // "/" is not allowed in file names
+      await downloadStyledExcel(sheets, filename);
+      notify(`Exported ${list.length} clients to ${filename}.`, "info");
+    } catch (e) { fail("Could not export clients", e); }
   }
 
   function exportRows(rows: object[], filename: string) {
@@ -455,6 +555,7 @@ export default function CRMApp() {
     <main className="main-area">
       <header className="topbar">
         <button className="icon-btn menu-btn" onClick={() => setNavOpen(true)} aria-label="Open menu"><Icon name="menu" size={20} /></button>
+        {tab !== "dashboard" && <button className="icon-btn back-btn" onClick={goBack} aria-label="Go back" title="Back"><Icon name="arrow_back" size={20} /></button>}
         <div className="grow"><h1>{titles[tab][0]}</h1><p className="muted">{titles[tab][1]}</p></div>
         <div className="top-actions">
           <span className="date-pill"><Icon name="calendar_month" size={14} />{new Date().toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}</span>
@@ -479,9 +580,11 @@ export default function CRMApp() {
           <Kpi icon="group" tone="blue" label="Total clients" value={clients.length} sub={`+${stats.newClients} this week`} onClick={() => setTab("clients")} />
           <Kpi icon="event_available" tone="sky" label="Today's tests" value={stats.todays.length} sub={`${stats.todayBlood} blood · ${stats.todays.length - stats.todayBlood} Tele GP`} onClick={() => goTests("Today")} />
           <Kpi icon="trending_up" tone="indigo" label="Next 7 days" value={stats.upcoming} sub="upcoming open tests" onClick={() => goTests("Next 7 days")} />
-          <Kpi icon="schedule" tone="amber" label="Pending" value={stats.pending} sub="pending + rescheduled" onClick={() => { goTests("All"); setStatusFilter("Pending"); }} />
+          <Kpi icon="schedule" tone="amber" label="Pending" value={stats.pending} sub="pending, scheduled, rescheduled" onClick={() => { goTests("All"); setStatusFilter("Pending"); }} />
           <Kpi icon="warning" tone="red" label="Overdue" value={stats.overdue.length} sub="past date, still open" onClick={() => goTests("Overdue")} />
           <Kpi icon="check_circle" tone="green" label="Completed" value={stats.completed} sub={`${stats.completionRate}% completion rate`} onClick={() => { goTests("All"); setStatusFilter("Completed"); }} />
+          <Kpi icon="location_off" tone="red" label="Non-serviceable" value={stats.nonServiceable} sub={`${clients.length ? Math.round((stats.nonServiceable / clients.length) * 100) : 0}% of all clients`} />
+          <Kpi icon="family_restroom" tone="indigo" label="Family members" value={stats.familyMembers} sub={`in ${stats.families} famil${stats.families === 1 ? "y" : "ies"}`} />
         </div>
 
         <div className="dash-grid">
@@ -576,7 +679,7 @@ export default function CRMApp() {
           <div className="searchbox"><Icon name="search" size={17} /><input placeholder="Search name, mobile, PIN, agent or package…" value={search} onChange={e => setSearch(e.target.value)} />{search && <button className="clear" onClick={() => setSearch("")}><Icon name="close" size={14} /></button>}</div>
           <div className="toolbar-actions">
             <button className="secondary" onClick={() => setTab("upload")}><Icon name="upload" size={16} /> Import</button>
-            <button className="secondary" onClick={() => exportRows(filteredClients.map(({ id, ...r }) => r), "clients.xlsx")}><Icon name="download" size={16} /> Export</button>
+            <button className="secondary" onClick={() => exportClients(filteredClients)}><Icon name="download" size={16} /> Export</button>
             <button className="primary" onClick={openNewClient}><Icon name="add" size={17} /> Add client</button>
           </div>
         </div>
@@ -584,7 +687,8 @@ export default function CRMApp() {
           <FilterSelect label="Agent" value={agentFilter} onChange={setAgentFilter} options={[["All", "All agents"], ["none", "Unassigned"], ...agents.map(a => [a.id, a.name] as [string, string])]} />
           <FilterSelect label="Package" value={packageFilter} onChange={setPackageFilter} options={[["All", "All packages"], ["none", "Not set"], ...PACKAGES.map(p => [p, p] as [string, string])]} />
           <FilterSelect label="Call status" value={callFilter} onChange={setCallFilter} options={[["All", "Any"], ["", "Not set"], ...CALL_STATUSES.map(s => [s, s] as [string, string])]} />
-          {(agentFilter !== "All" || packageFilter !== "All" || callFilter !== "All" || search) && <button className="text-btn" onClick={() => { setAgentFilter("All"); setPackageFilter("All"); setCallFilter("All"); setSearch(""); }}>Clear filters</button>}
+          <FilterSelect label="Tests" value={testFilter} onChange={setTestFilter} options={[["All", "All clients"], ["pending", "Pending tests"]]} />
+          {(agentFilter !== "All" || packageFilter !== "All" || callFilter !== "All" || testFilter !== "All" || search) && <button className="text-btn" onClick={() => { setAgentFilter("All"); setPackageFilter("All"); setCallFilter("All"); setTestFilter("All"); setSearch(""); }}>Clear filters</button>}
           <span className="result-count">{filteredClients.length} of {clients.length} clients</span>
         </div>
         {isAdmin && filteredClients.length > 0 && (() => {
@@ -602,7 +706,7 @@ export default function CRMApp() {
           <thead><tr>{isAdmin && <th className="check-col"><input type="checkbox" aria-label="Select all clients"
             checked={filteredClients.length > 0 && filteredClients.every(c => selectedIds.has(c.id))}
             ref={el => { if (el) { const n = filteredClients.filter(c => selectedIds.has(c.id)).length; el.indeterminate = n > 0 && n < filteredClients.length; } }}
-            onChange={e => setSelectedIds(e.target.checked ? new Set(filteredClients.map(c => c.id)) : new Set())} /></th>}<th>Client</th><th>Contact</th><th>Agent</th><th>Package</th><th>Tests</th><th>Next test</th><th>Call status</th><th></th></tr></thead>
+            onChange={e => setSelectedIds(e.target.checked ? new Set(filteredClients.map(c => c.id)) : new Set())} /></th>}<th>Client</th><th>Contact</th><th>Agent</th><th>Package</th><th>Tests</th><th>Next test</th><th>Call status</th><th className="th-action">Action</th></tr></thead>
           <tbody>{filteredClients.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(c => {
             const cb = bookingsByClient.get(c.id) || [];
             const bt = cb.filter(b => typeOf(b) === "Blood Test").length;
@@ -683,18 +787,18 @@ export default function CRMApp() {
 
       {/* ============ AGENTS ============ */}
       {tab === "agents" && isAdmin && <section className="page-content">
-        <div className="toolbar"><div className="searchbox"><Icon name="search" size={17} /><input placeholder="Search agent name, mobile or area…" value={search} onChange={e => setSearch(e.target.value)} /></div><div className="toolbar-actions"><button className="secondary" onClick={() => exportRows(agentPerf.map(p => ({ Name: p.agent.name, Mobile: p.agent.mobile, Email: p.agent.email || "", Area: p.agent.area || "", Active: p.agent.active !== false ? "Yes" : "No", Clients: p.clients, Tests: p.tests, Completed: p.done, "Completion %": p.rate })), "agents.xlsx")}><Icon name="download" size={16} /> Export</button><button className="primary" onClick={() => openAgent(null)}><Icon name="add" size={17} /> Add agent</button></div></div>
+        <div className="toolbar"><div className="searchbox"><Icon name="search" size={17} /><input placeholder="Search agent name, mobile or area…" value={search} onChange={e => setSearch(e.target.value)} /></div><div className="toolbar-actions"><button className="secondary" onClick={() => exportRows(agentPerf.map(p => ({ Name: p.agent.name, Mobile: p.agent.mobile, Email: p.agent.email || "", Area: p.agent.area || "", Active: p.agent.active !== false ? "Yes" : "No", Clients: p.clients, Tests: p.tests, Completed: p.done, "Pending clients": p.pending, "Completion %": p.rate })), "agents.xlsx")}><Icon name="download" size={16} /> Export</button><button className="primary" onClick={() => openAgent(null)}><Icon name="add" size={17} /> Add agent</button></div></div>
         <div className="kpi-grid four">
           <Kpi icon="how_to_reg" tone="blue" label="Total agents" value={agents.length} />
           <Kpi icon="check_circle" tone="green" label="Active agents" value={agents.filter(a => a.active !== false).length} />
           <Kpi icon="group" tone="sky" label="Clients assigned" value={clients.filter(c => c.agentId).length} />
-          <Kpi icon="schedule" tone="amber" label="Unassigned clients" value={clients.filter(c => !c.agentId).length} onClick={() => { setAgentFilter("none"); setTab("clients"); }} />
+          <Kpi icon="schedule" tone="amber" label="Unassigned clients" value={clients.filter(c => !c.agentId).length} onClick={() => { setAgentFilter("none"); setTestFilter("All"); setTab("clients"); }} />
         </div>
         <div className="agent-grid">
-          {agentPerf.filter(p => `${p.agent.name} ${p.agent.mobile} ${p.agent.area || ""} ${p.agent.email || ""}`.toLowerCase().includes(search.toLowerCase())).map(({ agent: a, clients: cc, tests, done, rate }) => <div className={`agent-card ${a.active === false ? "inactive" : ""}`} key={a.id}>
+          {agentPerf.filter(p => `${p.agent.name} ${p.agent.mobile} ${p.agent.area || ""} ${p.agent.email || ""}`.toLowerCase().includes(search.toLowerCase())).map(({ agent: a, clients: cc, tests, done, pending, rate }) => <div className={`agent-card ${a.active === false ? "inactive" : ""}`} key={a.id}>
             <div className="agent-top"><div className="avatar lg">{initials(a.name)}</div><div className="grow"><b>{a.name}</b><small>{a.area || "No area set"}</small></div><span className={`status ${a.active === false ? "cancelled" : "completed"}`}>{a.active === false ? "Inactive" : "Active"}</span></div>
             <div className="agent-contact">{a.mobile && <span>{a.mobile}</span>}{a.email && <a href={`mailto:${a.email}`}><Icon name="mail" size={13} /> {a.email}</a>}</div>
-            <div className="agent-stats"><button onClick={() => { setAgentFilter(a.id); setSearch(""); setTab("clients"); }}><b>{cc}</b><small>Clients</small></button><div><b>{tests}</b><small>Tests</small></div><div><b>{done}</b><small>Completed</small></div></div>
+            <div className="agent-stats"><button onClick={() => { setAgentFilter(a.id); setTestFilter("All"); setSearch(""); setTab("clients"); }}><b>{cc}</b><small>Clients</small></button><div><b>{tests}</b><small>Tests</small></div><div><b>{done}</b><small>Completed</small></div><button onClick={() => { setAgentFilter(a.id); setTestFilter("pending"); setSearch(""); setTab("clients"); }} title="Show this agent's clients with pending tests"><b className={pending ? "c-amber" : ""}>{pending}</b><small>Pending clients</small></button></div>
             <div className="progress"><span style={{ width: `${rate}%` }} /></div><small className="muted">{rate}% completion rate</small>
             {a.notes && <p className="agent-notes">{a.notes}</p>}
             <div className="agent-actions"><button className="secondary sm" onClick={() => openAgent(a)}><Icon name="edit" size={14} /> Edit</button><button className="secondary sm" onClick={() => toggleAgent(a)}><Icon name="power_settings_new" size={14} /> {a.active === false ? "Activate" : "Deactivate"}</button><button className="secondary sm danger" onClick={() => removeAgent(a)}><Icon name="delete" size={14} /></button></div>
@@ -717,13 +821,12 @@ export default function CRMApp() {
       const cb = [...(bookingsByClient.get(c.id) || [])].sort((a, b) => (b.testDate + b.testTime).localeCompare(a.testDate + a.testTime));
       const bt = cb.filter(b => typeOf(b) === "Blood Test").length;
       const done = cb.filter(b => b.status === "Completed").length;
-      const pend = cb.filter(isOpen).length;
       const next = [...cb].reverse().find(b => b.testDate >= today && isOpen(b));
       return <Modal wide title="Client profile" close={() => setProfileClient(null)}><div className="profile-body">
         <div className="profile-hero">
           <div className="avatar xl">{initials(c.clientName)}</div>
           <div className="grow"><h2>{c.clientName}</h2>
-            <div className="profile-meta"><span><Icon name="call" size={13} />{c.mobile}</span><span><Icon name="location_on" size={13} />{c.pinCode || "PIN —"}</span><span><Icon name="how_to_reg" size={13} />{c.agentName || "No agent"}</span>{c.package && <span className="pkg-badge"><Icon name="inventory_2" size={11} /> {c.package}</span>}<span className={`status ${c.nonServiceable ? "cancelled" : "completed"}`}>{c.nonServiceable ? "Non-serviceable" : "Serviceable"}</span></div>
+            <div className="profile-meta"><span><Icon name="call" size={13} />{c.mobile}</span><span><Icon name="location_on" size={13} />{c.pinCode || "PIN —"}</span>{c.dob && <span><Icon name="cake" size={13} />{formatDate(c.dob)}</span>}<span><Icon name="how_to_reg" size={13} />{c.agentName || "No agent"}</span>{c.package && <span className="pkg-badge"><Icon name="inventory_2" size={11} /> {c.package}</span>}<span className={`status ${c.nonServiceable ? "cancelled" : "completed"}`}>{c.nonServiceable ? "Non-serviceable" : "Serviceable"}</span></div>
           </div>
           <div className="profile-actions">
             <button className="secondary" onClick={() => openEdit(c)}><Icon name="edit" size={15} /> Edit</button>
@@ -732,30 +835,46 @@ export default function CRMApp() {
         </div>
         <div className="profile-stats">
           <div><small>Total tests</small><b>{cb.length}</b></div><div><small>Blood tests</small><b className="c-blood">{bt}</b></div><div><small>Tele GP</small><b className="c-gp">{cb.length - bt}</b></div>
-          <div><small>Completed</small><b className="c-green">{done}</b></div><div><small>Open</small><b className="c-amber">{pend}</b></div><div><small>Next test</small><b className="next">{next ? `${formatDate(next.testDate)}${next.testTime ? " · " + fmtTime(next.testTime) : ""}` : "—"}</b></div>
+          <div><small>Completed</small><b className="c-green">{done}</b></div><div><small>Next test</small><b className="next">{next ? `${formatDate(next.testDate)}${next.testTime ? " · " + fmtTime(next.testTime) : ""}` : "—"}</b></div>
         </div>
-        <div className="profile-info"><div><small>Call status</small><select className={`chip-select ${csClass(c.callStatus)}`} value={normalizeCallStatus(c.callStatus)} onChange={e => quickCallStatus(c, e.target.value)}><option value="">—</option>{CALL_STATUSES.map(s => <option key={s}>{s}</option>)}</select></div><div><small>Client since</small><span>{c.createdAt ? formatDate(c.createdAt.slice(0, 10)) : "—"}</span></div><div className="wide"><small>Feedback</small><span>{c.feedback || "No feedback yet"}</span></div></div>
+        <div className="profile-info"><div><small>Call status</small><select className={`chip-select ${csClass(c.callStatus)}`} value={normalizeCallStatus(c.callStatus)} onChange={e => quickCallStatus(c, e.target.value)}><option value="">—</option>{CALL_STATUSES.map(s => <option key={s}>{s}</option>)}</select></div><div><small>Client created date</small><span>{c.createdAt ? formatDate(c.createdAt.slice(0, 10)) : "—"}</span></div><div className="wide"><small>Feedback</small><span>{c.feedback || "No feedback yet"}</span></div></div>
+        <div className="section-head"><h3>Family members{c.familyMembers?.length ? ` (${c.familyMembers.length})` : ""}</h3><button className="secondary sm" onClick={() => openFamily(c)}><Icon name="group_add" size={14} /> Add family member</button></div>
+        <div className="panel"><div className="table-wrap"><table>
+          <thead><tr><th>Name</th><th>Relation</th><th>Date of birth</th><th>Mobile</th><th>Email</th><th className="th-action">Action</th></tr></thead>
+          <tbody>{(c.familyMembers || []).map(m => <tr key={m.id}>
+            <td><b>{m.name}</b></td><td>{m.relation || "—"}</td><td>{m.dob ? formatDate(m.dob) : "—"}</td><td>{m.mobile || "—"}</td>
+            <td>{m.email ? <a href={`mailto:${m.email}`}>{m.email}</a> : "—"}</td>
+            <td><div className="action-row"><button title="Remove family member" className="danger-icon" onClick={() => removeFamily(c, m)}><Icon name="delete" size={15} /></button></div></td>
+          </tr>)}</tbody>
+        </table>{!c.familyMembers?.length && <Empty icon="family_restroom" text="No family members added yet." />}</div></div>
         <div className="section-head"><h3>Test history</h3><div className="toolbar-actions"><button className="secondary sm" onClick={() => openBooking(c, { testType: "Tele GP" })}><Icon name="stethoscope" size={14} /> Tele GP</button><button className="primary sm" onClick={() => openBooking(c)}><Icon name="add" size={14} /> Add test</button></div></div>
-        <div className="panel"><BookingTable rows={cb} today={today} hideClient onStatus={changeBooking} onEdit={openEditBooking} onDelete={isAdmin ? removeBooking : undefined} onRepeat={b => openBooking(c, { testType: typeOf(b), testName: b.testName, platform: b.platform })} /></div>
+        <div className="panel"><BookingTable rows={cb} today={today} hideClient hideBooked onStatus={changeBooking} onEdit={openEditBooking} onDelete={isAdmin ? removeBooking : undefined} onRepeat={b => openBooking(c, { testType: typeOf(b), testName: b.testName, platform: b.platform })} /></div>
       </div></Modal>;
     })()}
 
     {/* ============ CLIENT FORM ============ */}
-    {showClient && <Modal title={editingClient ? "Edit client" : "Add new client"} subtitle={editingClient ? editingClient.clientName : "Basic details, package and agent"} close={() => setShowClient(false)}><form className="form-grid" onSubmit={saveClient}>
+    {showClient && <Modal title={editingClient ? "Edit client" : "Add new client"} subtitle={editingClient ? editingClient.clientName : "Basic details and agent"} close={() => setShowClient(false)}><form className="form-grid" onSubmit={saveClient}>
       <div className="form-section">Client details</div>
       <Field label="Client name *"><input required autoFocus value={clientForm.clientName} onChange={e => setClientForm({ ...clientForm, clientName: e.target.value })} placeholder="Full name" /></Field>
       <Field label="Mobile number *"><input required type="tel" inputMode="numeric" pattern="[0-9]{10}" maxLength={10} title="Enter a 10-digit mobile number" value={clientForm.mobile} onChange={e => setClientForm({ ...clientForm, mobile: e.target.value.replace(/\D/g, "").slice(0, 10) })} placeholder="10-digit mobile" />{clientForm.mobile && clientForm.mobile.length < 10 && <small className="hint">{10 - clientForm.mobile.length} more digit{10 - clientForm.mobile.length > 1 ? "s" : ""}</small>}{duplicateClient && <small className="warn-text"><Icon name="warning" size={12} /> Already exists: {duplicateClient.clientName}</small>}</Field>
       <Field label="Current PIN code"><input inputMode="numeric" maxLength={6} value={clientForm.pinCode} onChange={e => setClientForm({ ...clientForm, pinCode: e.target.value })} placeholder="6-digit PIN" /></Field>
-      <Field label="Call status"><select value={clientForm.callStatus} onChange={e => setClientForm({ ...clientForm, callStatus: e.target.value })}><option value="">—</option>{CALL_STATUSES.map(s => <option key={s}>{s}</option>)}</select></Field>
-      <div className="form-section">Package & assignment</div>
-      <Field label="Package"><div className="pkg-picker">{PACKAGES.map(p => <button type="button" key={p} className={clientForm.package === p ? "active" : ""} onClick={() => setClientForm({ ...clientForm, package: clientForm.package === p ? "" : p })}>{p}</button>)}</div></Field>
+      <Field label="Serviceable"><select value={clientForm.nonServiceable ? "no" : "yes"} onChange={e => setClientForm({ ...clientForm, nonServiceable: e.target.value === "no" })}><option value="yes">Yes</option><option value="no">No</option></select></Field>
+      <Field label="Email"><input type="email" value={clientForm.email} onChange={e => setClientForm({ ...clientForm, email: e.target.value.trim() })} placeholder="name@example.com" /></Field>
+      <Field label="Date of birth"><input type="date" max={today} value={clientForm.dob} onChange={e => setClientForm({ ...clientForm, dob: e.target.value })} /></Field>
       <Field label="Agent"><select value={clientForm.agentId} onChange={e => setClientForm({ ...clientForm, agentId: e.target.value })}><option value="">Unassigned</option>{agents.filter(a => a.active !== false || a.id === clientForm.agentId).map(a => <option key={a.id} value={a.id}>{a.name}{a.mobile ? ` — ${a.mobile}` : ""}{a.active === false ? " (inactive)" : ""}</option>)}</select>{!agents.length && <small className="muted">{isAdmin ? <>No agents yet. <button type="button" className="text-btn" onClick={() => { setShowClient(false); setTab("agents"); openAgent(null); }}>Create agent</button></> : "No agents yet. Ask admin to add agents."}</small>}</Field>
       <Field label="Feedback / notes" wide><textarea rows={3} value={clientForm.feedback} onChange={e => setClientForm({ ...clientForm, feedback: e.target.value })} placeholder="Call notes, preferences…" /></Field>
-      <label className="check-field"><input type="checkbox" checked={clientForm.nonServiceable} onChange={e => setClientForm({ ...clientForm, nonServiceable: e.target.checked })} /> Mark as non-serviceable (location not covered)</label>
       <div className="modal-actions"><button type="button" className="secondary" onClick={() => setShowClient(false)}>Cancel</button><button className="primary" disabled={saving}>{saving ? "Saving…" : editingClient ? "Update client" : "Save client"}</button></div>
     </form></Modal>}
 
     {/* ============ AGENT FORM ============ */}
+    {familyFor && <Modal title="Add family member" subtitle={`Family of ${familyFor.clientName}`} close={() => setFamilyFor(null)}><form className="form-grid" onSubmit={saveFamily}>
+      <Field label="Name *"><input required autoFocus value={familyForm.name} onChange={e => setFamilyForm({ ...familyForm, name: e.target.value })} placeholder="Full name" /></Field>
+      <Field label="Relation to client *"><select required value={familyForm.relation} onChange={e => setFamilyForm({ ...familyForm, relation: e.target.value })}><option value="">Select relation</option>{RELATIONS.map(r => <option key={r}>{r}</option>)}</select></Field>
+      <Field label="Date of birth"><input type="date" max={today} value={familyForm.dob} onChange={e => setFamilyForm({ ...familyForm, dob: e.target.value })} /></Field>
+      <Field label="Mobile number"><input type="tel" inputMode="numeric" pattern="[0-9]{10}" maxLength={10} title="Enter a 10-digit mobile number" value={familyForm.mobile} onChange={e => setFamilyForm({ ...familyForm, mobile: e.target.value.replace(/\D/g, "").slice(0, 10) })} placeholder="10-digit mobile" /></Field>
+      <Field label="Email" wide><input type="email" value={familyForm.email} onChange={e => setFamilyForm({ ...familyForm, email: e.target.value })} placeholder="name@example.com" /></Field>
+      <div className="modal-actions"><button type="button" className="secondary" onClick={() => setFamilyFor(null)}>Cancel</button><button className="primary" disabled={saving}>{saving ? "Saving…" : "Add member"}</button></div>
+    </form></Modal>}
     {showAgent && <Modal title={editingAgent ? "Edit agent" : "Add new agent"} subtitle="Agent profile shown in the client agent dropdown" close={() => setShowAgent(false)}><form className="form-grid" onSubmit={saveAgent}>
       <Field label="Agent name *"><input required autoFocus value={agentForm.name} onChange={e => setAgentForm({ ...agentForm, name: e.target.value })} placeholder="e.g. Amit Kumar" /></Field>
       <Field label="Mobile number *"><input required type="tel" inputMode="numeric" pattern="[0-9]{10}" maxLength={10} title="Enter a 10-digit mobile number" value={agentForm.mobile} onChange={e => setAgentForm({ ...agentForm, mobile: e.target.value.replace(/\D/g, "").slice(0, 10) })} placeholder="10-digit mobile" />{agentForm.mobile && agentForm.mobile.length < 10 && <small className="hint">{10 - agentForm.mobile.length} more digit{10 - agentForm.mobile.length > 1 ? "s" : ""}</small>}</Field>
@@ -771,17 +890,19 @@ export default function CRMApp() {
       <Field label="Client *" wide><select required disabled={!!editingBooking} value={selectedClient?.id || ""} onChange={e => setSelectedClient(clients.find(c => c.id === e.target.value) || null)}><option value="">Choose a client</option>{clients.map(c => <option key={c.id} value={c.id}>{c.clientName} — {c.mobile}{c.package ? ` · ${c.package}` : ""}</option>)}</select></Field>
       {bookingItems.map((it, idx) => <div className={`test-item ${it.testType === "Tele GP" ? "gp" : "blood"}`} key={it.key}>
         <div className="test-item-head"><b>{editingBooking ? "Test details" : `Test #${idx + 1}`}</b>
-          <div className="seg">{TEST_TYPES.map(t => <button type="button" key={t} className={it.testType === t ? "active" : ""} onClick={() => updateItem(it.key, { testType: t })}>{t === "Tele GP" ? <Icon name="stethoscope" size={13} /> : <Icon name="water_drop" size={13} />}{t}</button>)}</div>
+          <div className="seg">{TEST_TYPES.map(t => <button type="button" key={t} className={it.testType === t ? "active" : ""} onClick={() => updateItem(it.key, t === it.testType ? { testType: t } : { testType: t, testName: "" })}>{t === "Tele GP" ? <Icon name="stethoscope" size={13} /> : <Icon name="water_drop" size={13} />}{t}</button>)}</div>
           {bookingItems.length > 1 && <button type="button" className="icon-btn danger-icon" title="Remove" onClick={() => setBookingItems(items => items.filter(i => i.key !== it.key))}><Icon name="delete" size={15} /></button>}
         </div>
         <div className="test-item-grid">
-          <Field label={it.testType === "Tele GP" ? "Consultation / doctor *" : "Blood test name *"} wide2><input required list="test-names" placeholder={it.testType === "Tele GP" ? "e.g. GP Consultation" : "e.g. CBC Blood Test"} value={it.testName} onChange={e => updateItem(it.key, { testName: e.target.value })} /></Field>
-          <Field label="Platform"><input value={it.platform} onChange={e => updateItem(it.key, { platform: e.target.value })} /></Field>
+          <Field label={it.testType === "Tele GP" ? "Consultation / doctor *" : "Blood test name *"} wide2>{it.testType === "Tele GP"
+            ? <input required list="test-names" placeholder="e.g. GP Consultation" value={it.testName} onChange={e => updateItem(it.key, { testName: e.target.value })} />
+            : <select required value={it.testName} onChange={e => updateItem(it.key, { testName: e.target.value })}><option value="">Select test / package</option>{PACKAGES.map(p => <option key={p}>{p}</option>)}{it.testName && !PACKAGES.includes(it.testName) && <option value={it.testName}>{it.testName}</option>}</select>}</Field>
+          <Field label="Platform"><select value={it.platform} onChange={e => updateItem(it.key, { platform: e.target.value })}><option value="">Select platform</option>{PLATFORMS.map(p => <option key={p}>{p}</option>)}{it.platform && !PLATFORMS.includes(it.platform) && <option value={it.platform}>{it.platform}</option>}</select></Field>
           <Field label="Status"><select value={it.status} onChange={e => updateItem(it.key, { status: e.target.value as BookingStatus, testDone: e.target.value === "Completed" })}>{STATUSES.map(s => <option key={s}>{s}</option>)}</select></Field>
-          <Field label="Booking date *"><input type="date" required value={it.bookingDate} onChange={e => updateItem(it.key, { bookingDate: e.target.value })} /></Field>
-          <Field label="Booking time"><input type="time" value={it.bookingTime} onChange={e => updateItem(it.key, { bookingTime: e.target.value })} /></Field>
-          <Field label={it.testType === "Tele GP" ? "Consultation date *" : "Test date *"}><input type="date" required value={it.testDate} onChange={e => updateItem(it.key, { testDate: e.target.value })} /></Field>
-          <Field label={it.testType === "Tele GP" ? "Consultation time" : "Test time"}><input type="time" value={it.testTime} onChange={e => updateItem(it.key, { testTime: e.target.value })} /></Field>
+          <Field label={it.testType === "Tele GP" ? "Consultation scheduled date & time *" : "Test scheduled date & time *"} wide2><div className="dt-pair">
+            <input type="date" required aria-label="Scheduled date" value={it.testDate} onChange={e => updateItem(it.key, { testDate: e.target.value })} />
+            <input type="time" aria-label="Scheduled time" value={it.testTime} onChange={e => updateItem(it.key, { testTime: e.target.value })} />
+          </div></Field>
           {it.status === "Completed" && <><Field label="Completion date"><input type="date" value={it.completionDate} onChange={e => updateItem(it.key, { completionDate: e.target.value })} /></Field><Field label="Completion time"><input type="time" value={it.completionTime} onChange={e => updateItem(it.key, { completionTime: e.target.value })} /></Field></>}
           <Field label="Feedback" wide><textarea rows={2} value={it.feedback} onChange={e => updateItem(it.key, { feedback: e.target.value })} /></Field>
         </div>
@@ -957,16 +1078,16 @@ function Pager({ page, total, onPage }: { page: number; total: number; onPage: (
   if (pages <= 1) return null;
   return <div className="pager"><span className="muted">Showing {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, total)} of {total}</span><div><button className="icon-btn" disabled={page <= 1} onClick={() => onPage(page - 1)}><Icon name="chevron_left" size={16} /></button><span className="page-num">{page} / {pages}</span><button className="icon-btn" disabled={page >= pages} onClick={() => onPage(page + 1)}><Icon name="chevron_right" size={16} /></button></div></div>;
 }
-function BookingTable({ rows, today, onStatus, onEdit, onDelete, onRepeat, onClient, hideClient = false }: { rows: TestBooking[]; today: string; onStatus: (b: TestBooking, p: Partial<TestBooking>) => void; onEdit?: (b: TestBooking) => void; onDelete?: (b: TestBooking) => void; onRepeat?: (b: TestBooking) => void; onClient?: (id: string) => void; hideClient?: boolean }) {
+function BookingTable({ rows, today, onStatus, onEdit, onDelete, onRepeat, onClient, hideClient = false, hideBooked = false }: { rows: TestBooking[]; today: string; onStatus: (b: TestBooking, p: Partial<TestBooking>) => void; onEdit?: (b: TestBooking) => void; onDelete?: (b: TestBooking) => void; onRepeat?: (b: TestBooking) => void; onClient?: (id: string) => void; hideClient?: boolean; hideBooked?: boolean }) {
   return <div className="table-wrap"><table>
-    <thead><tr><th>{hideClient ? "Test" : "Client / Test"}</th><th>Type</th><th>Test date & time</th><th>Booked on</th><th>Platform</th><th>Status</th><th>Completed</th><th></th></tr></thead>
+    <thead><tr><th>{hideClient ? "Test" : "Client / Test"}</th><th>Type</th><th>{hideBooked ? "Booking date & time" : "Test date & time"}</th>{!hideBooked && <th>Booked on</th>}<th>Platform</th><th>Status</th><th>Completed</th><th className="th-action">Action</th></tr></thead>
     <tbody>{rows.map(b => {
       const od = isOverdue(b, today);
       return <tr key={b.id} className={od ? "row-overdue" : ""}>
         <td>{hideClient ? <b>{b.testName}</b> : <><button className="link-name" onClick={() => onClient?.(b.clientId)}>{b.clientName}</button><small className="cell-sub">{b.testName}</small></>}{b.feedback && <small className="cell-sub note" title={b.feedback}>{b.feedback}</small>}</td>
         <td><TypeBadge type={typeOf(b)} /></td>
         <td><b className="date-strong">{formatDate(b.testDate)}</b><small className="cell-sub">{od ? <span className="tag-red">Overdue</span> : dayLabel(b.testDate, today)}{b.testTime ? ` · ${fmtTime(b.testTime)}` : ""}</small></td>
-        <td>{formatDate(b.bookingDate)}<small className="cell-sub">{fmtTime(b.bookingTime) || "—"}</small></td>
+        {!hideBooked && <td>{formatDate(b.bookingDate)}<small className="cell-sub">{fmtTime(b.bookingTime) || "—"}</small></td>}
         <td>{b.platform || "—"}</td>
         <td><StatusSelect value={b.status} onChange={s => onStatus(b, { status: s, testDone: s === "Completed" })} /></td>
         <td>{b.completionDate ? <>{formatDate(b.completionDate)}<small className="cell-sub">{fmtTime(b.completionTime) || ""}</small></> : <span className="muted">—</span>}</td>

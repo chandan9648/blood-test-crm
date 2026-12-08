@@ -177,7 +177,7 @@ export default function UploadPage({ uid, profile, isAdmin, clients, bookings, a
       ["Test Booking Timing", "24h or AM/PM", "10:30 · 8:30 AM"],
       ["Test Date Completed", "DD/MM/YYYY (date the test/consultation happened). Write 'cancel' if cancelled", "06/12/2026 · cancel"],
       ["Test Done Timing", "24h or AM/PM", "13:00"],
-      ["Status", "Test status", "completed · pending · report pending · cancel · rescheduled"],
+      ["Status", "Test status", "completed · pending · scheduled · report pending · cancel · rescheduled"],
       ["Test Done By Clients", "yes / no", "yes"],
       ["Test Platform", "Lab / platform", "HealthAssure · Practo"],
       ["Call Status", "A = Answered, N/A = Not Answered", "A · N/A · Busy · Call back · Not reachable · Not interested"],
