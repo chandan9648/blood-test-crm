@@ -815,6 +815,28 @@ export default function CRMApp() {
 /* ------------------------------------------------------------------ */
 /* Login                                                               */
 /* ------------------------------------------------------------------ */
+/** Login throttle: after MAX_LOGIN_ATTEMPTS failed sign-ins, the form is locked for LOGIN_LOCK_MS.
+ *  Stored in localStorage so a page reload does not reset it. This is a UX guard on this browser;
+ *  Firebase Auth's own server-side throttling (auth/too-many-requests) still applies on top. */
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const LOGIN_THROTTLE_KEY = "caretrack-login-throttle";
+type LoginThrottle = { fails: number; lockUntil: number };
+function readThrottle(): LoginThrottle {
+  try {
+    const t = JSON.parse(localStorage.getItem(LOGIN_THROTTLE_KEY) || "null") as LoginThrottle | null;
+    if (t && typeof t.fails === "number" && typeof t.lockUntil === "number") {
+      if (t.lockUntil && t.lockUntil <= Date.now()) return { fails: 0, lockUntil: 0 }; // lock expired
+      return t;
+    }
+  } catch {}
+  return { fails: 0, lockUntil: 0 };
+}
+function writeThrottle(t: LoginThrottle) {
+  try { if (t.fails || t.lockUntil) localStorage.setItem(LOGIN_THROTTLE_KEY, JSON.stringify(t)); else localStorage.removeItem(LOGIN_THROTTLE_KEY); } catch {}
+}
+const fmtWait = (ms: number) => { const s = Math.ceil(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+
 function LoginScreen() {
   const { theme, toggle } = useTheme();
   const [email, setEmail] = useState("");
@@ -824,13 +846,42 @@ function LoginScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [caps, setCaps] = useState(false);
+  const [throttle, setThrottle] = useState<LoginThrottle>({ fails: 0, lockUntil: 0 });
+  const [now, setNow] = useState(() => Date.now());
+  const lockedMs = Math.max(0, throttle.lockUntil - now);
+  const locked = lockedMs > 0;
+
+  useEffect(() => { setThrottle(readThrottle()); }, []);
+  useEffect(() => {
+    if (!throttle.lockUntil) return;
+    const id = setInterval(() => {
+      const t = Date.now(); setNow(t);
+      if (t >= throttle.lockUntil) { const reset = { fails: 0, lockUntil: 0 }; writeThrottle(reset); setThrottle(reset); setError(""); }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [throttle.lockUntil]);
 
   async function login(e: React.FormEvent) {
-    e.preventDefault(); setError(""); setBusy(true);
+    e.preventDefault();
+    const current = readThrottle(); setThrottle(current); setNow(Date.now());
+    if (current.lockUntil > Date.now()) return;
+    setError(""); setBusy(true);
     try {
       await setPersistence(auth, remember ? browserLocalPersistence : browserSessionPersistence);
       await signInWithEmailAndPassword(auth, email.trim(), password);
-    } catch (err) { setError(authMessage((err as { code?: string }).code || "")); setBusy(false); }
+      writeThrottle({ fails: 0, lockUntil: 0 });
+    } catch (err) {
+      const code = (err as { code?: string }).code || "";
+      // Only wrong-credential failures count; network errors etc. do not lock the user out.
+      if (["auth/invalid-credential", "auth/wrong-password", "auth/user-not-found", "auth/invalid-email", "auth/too-many-requests"].includes(code)) {
+        const fails = readThrottle().fails + 1;
+        const next = fails >= MAX_LOGIN_ATTEMPTS ? { fails, lockUntil: Date.now() + LOGIN_LOCK_MS } : { fails, lockUntil: 0 };
+        writeThrottle(next); setThrottle(next); setNow(Date.now());
+        if (next.lockUntil) setError(`Too many failed attempts. Sign-in is locked for ${LOGIN_LOCK_MS / 60000} minutes.`);
+        else { const left = MAX_LOGIN_ATTEMPTS - fails; setError(`${authMessage(code)} ${left} attempt${left === 1 ? "" : "s"} left.`); }
+      } else setError(authMessage(code));
+      setPassword(""); setBusy(false);
+    }
   }
 
   return <div className="login-page">
@@ -859,7 +910,8 @@ function LoginScreen() {
             {caps && <p className="caps-warn"><Icon name="warning" size={13} /> Caps Lock is on</p>}
             <div className="login-row"><label className="remember"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)} /> Keep me signed in</label></div>
             {error && <div className="form-alert error"><Icon name="warning" size={15} />{error}</div>}
-            <button className="primary full lg" disabled={busy}>{busy ? <><span className="btn-spin" /> Signing in…</> : <>Sign in <Icon name="arrow_forward" size={17} /></>}</button>
+            {locked && <div className="form-alert error"><Icon name="lock" size={15} />Try again in {fmtWait(lockedMs)}</div>}
+            <button className="primary full lg" disabled={busy || locked}>{busy ? <><span className="btn-spin" /> Signing in…</> : <>Sign in <Icon name="arrow_forward" size={17} /></>}</button>
           </form>
         </>
         <div className="login-secure"><Icon name="verified_user" size={15} /> Accounts are created by your CRM administrator.</div>
