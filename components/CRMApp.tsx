@@ -652,7 +652,7 @@ export default function CRMApp() {
           </div>
 
           <div className="panel">
-            <div className="panel-head"><div><h3>{isAdmin ? "Top agents" : "Recent bookings"}</h3><p className="muted">{isAdmin ? "By number of tests" : "Latest test activity"}</p></div>{isAdmin && <button className="text-btn" onClick={() => setTab("agents")}>All agents <Icon name="arrow_forward" size={14} /></button>}</div>
+            <div className="panel-head"><div><h3>{isAdmin ? "Top agents" : "Recent bookings"}</h3><p className="muted">{isAdmin ? "By number of tests" : "Latest test activity"}</p></div>{isAdmin && <button className="text-btn" onClick={() => setTab("agents")}>All agents ({agents.length}) <Icon name="arrow_forward" size={14} /></button>}</div>
             <div className="list">
               {isAdmin ? <>
                 {agentPerf.slice(0, 5).map((p, i) => <div className="list-row" key={p.agent.id}>
